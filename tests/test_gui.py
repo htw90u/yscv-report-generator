@@ -941,7 +941,7 @@ class GuiTest(unittest.TestCase):
                        {c: dict(v) for c, v in self.app.photo_captions.items()}, out)
         table = Document(out).tables[-1]
         caption_row = table.rows[2]  # 分類標題列、照片列之後的第一個說明列
-        texts = [c.text for c in caption_row.cells]
+        texts = [c.text for c in {id(c._tc): c for c in caption_row.cells}.values()]   # 合併儲存格只算一次
         self.assertEqual(texts, ['有說明', ''])  # 沒填的就是空白，沒有任何佔位字樣
         self.assertNotIn('[照片說明]', '\n'.join(c.text for c in unique_cells(Document(out))))
 

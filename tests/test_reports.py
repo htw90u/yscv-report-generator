@@ -43,7 +43,7 @@ nl = chr(10)
 
 
 TATAKA_DATA = dict(
-    year='115', month='10', day='15', volunteer='王小明', time_text='09:00～16:00', weather='陰',
+    start_year='115', start_month='10', start_day='15', end_year='115', end_month='10', end_day='16', volunteer='王小明', time_text='09:00～16:00', weather='陰',
     guide_booked='1', guide_walkin='', center_on='', center_text='櫃檯諮詢', other_on='', other_text='',
     incident='有', incident_text='遊客扭傷腳踝', facility='● 木棧板鬆動\n● 衛生紙不足', visitors='指標不清楚',
     reflection='收穫很多', questions='1. 問：海拔多高？答：約2600公尺。')
@@ -93,7 +93,7 @@ class ReportBuildTest(unittest.TestCase):
         self.assertEqual(warnings, [])
         table = doc.tables[0]
         self.assertEqual(cell_text(table, 1, 0), '王小明')
-        self.assertEqual(cell_text(table, 1, 1).replace('\n', ''), '115年10月15日')
+        self.assertEqual(cell_text(table, 1, 1).replace('\n', ''), '115年10月15日至115年10月16日')   # 和保育巡查同格式
         self.assertEqual(cell_text(table, 1, 2), '09:00～16:00')
         weather = r._cell(table, 1, 3)._tc.findall(qn('w:p'))[0]
         self.assertEqual(checked_symbols(weather), [False, True, False])   # 晴 陰 雨：只有「陰」打勾
@@ -198,6 +198,17 @@ class ReportBuildTest(unittest.TestCase):
         for shape in doc.inline_shapes:                           # 照片放得進儲存格，不超過高度上限
             self.assertLessEqual(shape.height / 914400, r.PHOTO_MAX_HEIGHT_IN + 0.01)
             self.assertLess(shape.width / 914400, 4.5)
+
+    def test_tataka_three_photos_fit_on_a_page(self):
+        path = os.path.join(self.tmp.name, 'wide.png')
+        Image.new('RGB', (400, 300), 'red').save(path)            # 4:3 橫式：填滿寬度會超過高度上限，要縮小
+        out = os.path.join(self.tmp.name, 'wide.docx')
+        r.build_tataka_report(TATAKA_TEMPLATE, TATAKA_DATA, {r.TATAKA_PHOTO_CATEGORY: [path]}, {}, out)
+        doc = Document(out)
+        self.assertAlmostEqual(doc.inline_shapes[0].height / 914400, r.PHOTO_MAX_HEIGHT_IN, places=2)
+        row = doc.tables[0]._tbl.tr_lst[9]
+        self.assertEqual(list(row.iter(qn('w:trHeight'))), [])    # 範本的 3 吋列高下限已拿掉
+        self.assertTrue(list(row.iter(qn('w:snapToGrid'))))       # 列高不會被文件格線進位
 
     def test_tataka_name_only_caption_and_no_photos(self):
         paths = self.photos(1)
@@ -356,7 +367,8 @@ class TatakaGuiTest(FormGuiTest):
     app_class = r.TatakaReportGUI
 
     def fill_all(self):
-        values = dict(year='115', month='10', day='15', volunteer='王小明', time_text='09:00～16:00', weather='晴',
+        values = dict(start_year='115', start_month='10', start_day='15', end_year='115', end_month='10', end_day='15',
+                      volunteer='王小明', time_text='09:00～16:00', weather='晴',
                       guide_booked='1', center_text='櫃檯諮詢', incident='無')
         for name, value in values.items():
             self.fill(name, value)
@@ -369,7 +381,43 @@ class TatakaGuiTest(FormGuiTest):
     def test_tabs_and_default_date(self):
         titles = [self.app.notebook.tab(t, 'text').replace(' ' + g.MARK_MISSING, '') for t in self.app.notebook.tabs()]
         self.assertEqual(titles, ['基本資料', '服務項目', '設施與遊客意見', '心得與疑問解答', '相片記錄'])
-        self.assertEqual(self.app.year.get(), g.roc_date_parts()[0])      # 值勤日期預設今天
+        today = g.roc_date_parts()
+        self.assertEqual((self.start_date(), self.end_date()), (today, today))      # 值勤日期預設今天（起迄同一天）
+
+    def start_date(self):
+        return tuple(getattr(self.app, f'start_{p}').get() for p in ('year', 'month', 'day'))
+
+    def end_date(self):
+        return tuple(getattr(self.app, f'end_{p}').get() for p in ('year', 'month', 'day'))
+
+    def test_end_date_follows_start_until_the_user_changes_it(self):
+        self.fill('start_month', '3')
+        self.fill('start_day', '8')
+        self.app._sync_end_date()
+        self.assertEqual(self.end_date(), self.start_date())                 # 只有一天：改起日就好
+        self.fill('end_day', '10')                                           # 三天的勤務
+        self.fill('start_day', '9')
+        self.app._sync_end_date()
+        self.assertEqual(self.end_date()[2], '10')                           # 使用者改過的迄日不蓋掉
+        data, error = self.app.collect_data()
+        self.assertIsNone(error)
+        self.assertTrue(self.app.output_name(data).endswith('0309-10_塔塔加保育宣導回報單'))
+
+    def test_old_draft_with_a_single_date_becomes_a_one_day_range(self):
+        old = {'version': g.DRAFT_VERSION, 'report': 'tataka',
+               'fields': {'year': '115', 'month': '9', 'day': '30', 'volunteer': '王小明'}}
+        self.assertEqual(self.app.apply_draft(old), [])
+        self.assertEqual((self.start_date(), self.end_date()), (('115', '9', '30'), ('115', '9', '30')))
+        self.assertEqual(self.app.volunteer.get(), '王小明')
+
+    def test_multi_day_draft_roundtrip(self):
+        self.fill_all()
+        self.fill('end_day', '17')
+        draft = json.loads(json.dumps(self.app.build_draft()))
+        self.app._clear_widgets()
+        self.app.apply_draft(draft)
+        self.app._sync_end_date()
+        self.assertEqual(self.end_date(), ('115', '10', '17'))
 
     def test_blank_fields_and_tab_marks(self):
         blanks = self.app.find_blank_fields({})
@@ -417,11 +465,16 @@ class TatakaGuiTest(FormGuiTest):
 
     def test_collect_data_validates_date(self):
         self.fill_all()
-        self.fill('month', '2')
-        self.fill('day', '30')
+        self.fill('start_month', '2')
+        self.fill('start_day', '30')
         data, error = self.app.collect_data()
         self.assertIsNone(data)
-        self.assertIn('值勤日期', error)
+        self.assertIn('值勤日期（起）', error)
+        self.fill('start_day', '20')
+        self.fill('end_month', '13')
+        self.assertIn('值勤日期（迄）', self.app.collect_data()[1])
+        self.fill('end_month', '1')
+        self.assertIn('不可晚於', self.app.collect_data()[1])
 
     def test_draft_roundtrip_keeps_checkboxes_and_choices(self):
         self.fill_all()
@@ -517,7 +570,7 @@ class TatakaGuiTest(FormGuiTest):
         self.assertEqual(self.app.draft_name(data, now), '1151015_塔塔加保育宣導回報單草稿_John Smith_1015_0930')
         data['volunteer'] = '王小明、'                                         # 只有一位（多餘的分隔符號不算）
         self.assertEqual(self.app.draft_name(data, now), '1151015_塔塔加保育宣導回報單草稿_王小明_1015_0930')
-        name = self.app.draft_name({'year': '115', 'month': '10', 'day': '15', 'volunteer': '王小:明'}, now)
+        name = self.app.draft_name(dict(data, volunteer='王小:明'), now)
         self.assertEqual(name, '1151015_塔塔加保育宣導回報單草稿_王小明_1015_0930')
         self.assertEqual(self.app.draft_name({}, g.datetime(2026, 10, 15, 9, 30)),
                          '塔塔加保育宣導回報單草稿_1015_0930')

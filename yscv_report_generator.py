@@ -27,6 +27,7 @@ from tkinter import messagebox as native_messagebox
 from tkinter import font as tkfont
 
 from docx import Document
+from docx.enum.table import WD_ALIGN_VERTICAL
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
@@ -161,6 +162,14 @@ HEADING_H = 0.45        # 「九、服勤照片」標題
 PHOTO_ROW_PAD = 0.04
 CAPTION_LINE_H = 0.2    # 說明文字每行高度（12pt）
 CAPTION_PAD = 0.08
+GRID_COLS = 6           # 照片表格的格線數：一列放 1、2、3 張都能整除
+MAX_ROW_PHOTO_H = 5.5   # 為了填滿頁面而放大時，照片高度的上限（吋）
+MIN_SHRINK = {1: 0.7, 2: 0.7, 3: 0.85}   # 為了少留白，照片最多縮到原本高度的幾倍（依一列幾張；3 張並排已經較小）
+PAGE_COST = 3.0         # 排版評分：多一頁、一列只有 1 張、一列 3 張、縮小、放大各扣幾分（留白是「吋數的平方」）
+LONE_COST = 1.5
+TRIPLE_COST = 0.6
+SHRINK_COST = 1.5
+GROW_COST = 0.3
 PAGE_SAFETY = 0.25      # 每頁預留的誤差空間，避免估算偏差造成多出一頁
 
 # 產生 Word 時照片章節的順序（與畫面上放在哪個分頁無關）
@@ -609,20 +618,21 @@ class PhotoItem:
     px_h: int = 1
     img_w: float = 0.0     # 嵌入文件的尺寸（吋）
     img_h: float = 0.0
+    failed: bool = False   # 載入失敗，以文字佔位（大小不伸縮）
 
     @property
     def landscape(self):
         return self.px_w >= self.px_h
 
 
-def size_photo(item, fit_width, max_portrait_h):
-    """橫式照片寬度填滿儲存格；直式照片同樣以填滿寬度為原則，過高時改以高度上限縮小。"""
+def size_photo(item, fit_width, max_h):
+    """照片以寬度填滿儲存格為原則，過高時改以高度上限縮小。"""
     aspect = item.px_h / item.px_w
-    if item.landscape or fit_width * aspect <= max_portrait_h:
+    if fit_width * aspect <= max_h:
         item.img_w, item.img_h = fit_width, fit_width * aspect
     else:
-        item.img_h = max_portrait_h
-        item.img_w = max_portrait_h / aspect
+        item.img_h = max_h
+        item.img_w = max_h / aspect
 
 
 def caption_height(text, line_chars):
@@ -634,69 +644,107 @@ def caption_height(text, line_chars):
     return lines * CAPTION_LINE_H + CAPTION_PAD
 
 
-def row_height(row, line_chars):
-    return (max(p.img_h for p in row) + PHOTO_ROW_PAD
-            + max(caption_height(p.caption, line_chars) for p in row))
+class PhotoRow:
+    """一列照片（1～3 張、同方向）。photo_h 是這列照片的高度，可以在 [low, high] 之間伸縮，preferred 是不必遷就頁面時的高度。"""
+
+    def __init__(self, category, items, table_w, max_h):
+        self.category = category
+        self.items = items
+        self.fit_width = table_w / len(items) - CELL_SIDE_PAD
+        self.text_h = PHOTO_ROW_PAD + max(caption_height(p.caption, self.fit_width * 72 / BODY_FONT_PT) for p in items)
+        half_width = table_w / 2 - CELL_SIDE_PAD    # 落單的橫式照片平常和兩張並排時一樣大，頁面有空位才放大
+        self.preferred = max(self._height(p, min(self.fit_width, half_width), max_h) for p in items)
+        self.high = max(self.preferred, max(self._height(p, self.fit_width, MAX_ROW_PHOTO_H) for p in items))
+        self.low = self.preferred if all(p.failed for p in items) else self.preferred * MIN_SHRINK[len(items)]
+
+    @staticmethod
+    def _height(item, width, max_h):
+        return item.img_h if item.failed else min(width * item.px_h / item.px_w, max_h)
+
+    def apply(self, photo_h):
+        """照片一律放大（或縮小）到剛好碰到這列的高度或儲存格的寬度，比例不變。"""
+        for item in self.items:
+            if not item.failed:
+                item.img_h = self._height(item, self.fit_width, photo_h)
+                item.img_w = item.img_h * item.px_w / item.px_h
 
 
-class _Page:
-    """模擬中的一頁：累計已用掉的高度（標題列、說明文字、照片），用來判斷下一列放不放得下。"""
+def _fit_page(rows, room, last):
+    """把幾列照片放進高度 room 的空間（已扣掉標題與說明），回傳 (扣分, 各列照片高度)；縮到最小也放不下回傳 None。
 
-    def __init__(self, fixed=0.0):
-        self.used = fixed
-        self.rows = []       # [(分類, 列)]
-        self.last_category = None
-
-    def _extra(self, category):
-        """換到另一個分類時要多出的分類標題列與間隔。"""
-        if category == self.last_category:
-            return 0.0
-        return HEADER_H + (SPACER_H if self.last_category is not None else 0.0)
-
-    def _row_cost(self, category, row, line_chars):
-        return self._extra(category) + row_height(row, line_chars)
-
-    def fits(self, category, row, line_chars, page_h):
-        return self.used + self._row_cost(category, row, line_chars) <= page_h
-
-    def add(self, category, row, line_chars):
-        self.used += self._row_cost(category, row, line_chars)
-        self.rows.append((category, row))
-        self.last_category = category
-
-
-def build_rows(items):
-    """把一個分類的照片，依使用者排好的順序排成列：每列最多 2 張，而且同一列一定同方向。
-
-    順序完全不變；橫式與直式不並排，下一張方向和目前這列不同就另起一列（前一列可能只有 1 張）。
+    放不下就一起縮小，有空位就一起放大（每列依自己能伸縮的範圍分攤）；最後一頁不必填滿，所以不放大、留白也不扣分。
     """
-    rows = []
-    for item in items:
-        if rows and len(rows[-1]) < 2 and rows[-1][0].landscape == item.landscape:
-            rows[-1].append(item)
-        else:
-            rows.append([item])
-    return rows
+    preferred = sum(r.preferred for r in rows)
+    if preferred > room:
+        slack = preferred - sum(r.low for r in rows)
+        ratio = (preferred - room) / slack if slack > 0 else math.inf
+        if ratio > 1:
+            return None
+        return SHRINK_COST * ratio ** 2, [r.preferred - ratio * (r.preferred - r.low) for r in rows]
+    if last:
+        return 0.0, [r.preferred for r in rows]
+    slack = sum(r.high for r in rows) - preferred
+    ratio = min(1.0, (room - preferred) / slack) if slack > 0 else 0.0
+    blank = room - preferred - ratio * slack
+    return blank ** 2 + GROW_COST * ratio ** 2, [r.preferred + ratio * (r.high - r.preferred) for r in rows]
 
 
-def plan_layout(categories, page_h, start_y, line_chars):
-    """安排所有照片列，回傳依序排列的 [(分類, 列)]。
+def plan_pages(categories, page_h, start_y, table_w, max_h):
+    """安排所有照片：決定每列幾張、在哪裡換頁、每列多高，讓整份報告的留白最少。回傳 [[PhotoRow, ...], ...]（每頁一個清單）。
 
-    - 照片完全依使用者排好的順序，每列最多 2 張、同一列同方向（橫式與直式不並排，見 build_rows）；不會為了排滿頁面而調換順序。
-    - 每個分類（章節）的照片連在一起，分類之間依原本順序。
-    - 照片一律放大（或縮小）到「寬度剛好填滿儲存格，或高度達到儲存格上限」，不為了擠進頁面再縮小；
-      目前這一頁放不下下一列時就換頁。
-    - page_h 為內文可用高度，start_y 為照片區開始時已用掉的高度（吋）。
+    - 照片順序完全依使用者排的；分類之間依原本順序、不交錯；同一列一定同方向（橫式與直式不並排）。
+    - 每列 2 張；直式可以 3 張並排；只有同方向的張數是單數時，最後一張才會自己一列。
+    - 照片高度可以在 PhotoRow 的範圍內伸縮，把頁面填滿；不是逐列「放不下就換頁」，而是比較整份的扣分，選最好的換頁位置。
+    - page_h 為內文可用高度，start_y 為照片區開始時已用掉的高度，table_w 為表格寬度，max_h 為直式照片平常的高度上限（吋）。
     """
-    page = _Page(fixed=start_y)
-    sequence = []
-    for name, items in categories.items():
-        for row in build_rows(items):
-            if page.rows and not page.fits(name, row, line_chars, page_h):
-                page = _Page()
-            page.add(name, row, line_chars)
-            sequence.append((name, row))
-    return sequence
+    photos = [(name, item) for name, items in categories.items() for item in items]
+    count = len(photos)
+
+    def key(index):
+        return photos[index][0], photos[index][1].landscape
+
+    options = []         # 從第 i 張開始的一列有哪些排法：[PhotoRow, ...]
+    for i in range(count):
+        run = 1          # 從這張開始，連續同分類、同方向的張數（最多看 3 張）
+        while run < 3 and i + run < count and key(i + run) == key(i):
+            run += 1
+        sizes = [min(run, 2)] + ([3] if run == 3 and not photos[i][1].landscape else [])
+        options.append([PhotoRow(photos[i][0], [p for _, p in photos[i:i + n]], table_w, max_h) for n in sizes])
+
+    best = [None] * count + [(0.0, None, None)]      # best[i]：從第 i 張開始新的一頁，(總扣分, 這頁的列, 各列高度)
+
+    def try_page(start, index, rows, used, low, penalty):
+        """這頁已經有 rows，試著再加一列（從第 index 張開始）。"""
+        for row in options[index]:
+            header = 0.0
+            if not rows or rows[-1].category != row.category:
+                header = HEADER_H + (SPACER_H if rows else 0.0)
+            new_used, new_low = used + header + row.text_h, low + row.low
+            if rows and new_used + new_low > page_h:
+                continue
+            new_rows = rows + [row]
+            new_penalty = penalty + {1: LONE_COST, 2: 0.0, 3: TRIPLE_COST}[len(row.items)]
+            end = index + len(row.items)
+            fitted = _fit_page(new_rows, page_h - new_used, end == count)
+            if fitted is None:                       # 說明太長、一列就超過一頁：只好照最小的尺寸放
+                fitted = (0.0, [r.low for r in new_rows])
+            cost = PAGE_COST + new_penalty + fitted[0] + best[end][0]
+            if best[start] is None or cost < best[start][0]:
+                best[start] = (cost, new_rows, fitted[1])
+            if end < count:
+                try_page(start, end, new_rows, new_used, new_low, new_penalty)
+
+    for start in range(count - 1, -1, -1):
+        try_page(start, start, [], start_y if start == 0 else 0.0, 0.0, 0.0)
+
+    pages, index = [], 0
+    while index < count:
+        _, rows, heights = best[index]
+        for row, photo_h in zip(rows, heights):
+            row.apply(photo_h)
+        pages.append(rows)
+        index += sum(len(r.items) for r in rows)
+    return pages
 
 
 def _is_empty_paragraph(element):
@@ -733,6 +781,12 @@ def _mark_row(row, *flags):
         trPr.append(OxmlElement(flag))
 
 
+def _merge_cells(row, count):
+    """把照片表格的一列（GRID_COLS 格）合併成 count 個等寬的儲存格。"""
+    cells, span = row.cells, GRID_COLS // count
+    return [cells[i * span].merge(cells[(i + 1) * span - 1]) if span > 1 else cells[i] for i in range(count)]
+
+
 def _load_photos(photo_files, captions, fit_width, max_portrait_h, warnings, rotations=None, crops=None):
     """載入照片並計算尺寸。載入失敗的照片以文字佔位，不中斷整份報告。"""
     categories = {}
@@ -749,6 +803,7 @@ def _load_photos(photo_files, captions, fit_width, max_portrait_h, warnings, rot
             except Exception as e:
                 logging.error(f"無法載入照片 {name}: {e}")
                 warnings.append(f"照片「{name}」無法載入：{e}")
+                item.failed = True
                 item.img_w, item.img_h = fit_width, 0.4
             items.append(item)
         categories[category] = items
@@ -770,7 +825,6 @@ def _add_photo_section(doc, main_table, photo_files, captions, warnings, rotatio
     col_w = usable_w / 2
     fit_width = col_w - CELL_SIDE_PAD
     max_portrait_h = (page_h - HEADER_H - 2 * (CAPTION_LINE_H + CAPTION_PAD)) / 2 - PHOTO_ROW_PAD
-    line_chars = fit_width * 72 / BODY_FONT_PT  # 全形字寬 = 字級
 
     # 模板內可能已有「九、服勤照片」標題（內文段落或主表格內），有的話不重複新增
     heading_p = next((p for p in doc.paragraphs if '九、服勤照片' in p.text), None)
@@ -806,50 +860,50 @@ def _add_photo_section(doc, main_table, photo_files, captions, warnings, rotatio
         start_y = HEADING_H
 
     categories = _load_photos(photo_files, captions, fit_width, max_portrait_h, warnings, rotations, crops)
-    sequence = plan_layout(categories, page_h, start_y, line_chars)
+    pages = plan_pages(categories, page_h, start_y, usable_w, max_portrait_h)
 
-    # 連續同分類的列合成一張表格（跨頁時由 tblHeader 重複標題列）
-    segments = []
-    for category, row in sequence:
-        if segments and segments[-1][0] == category:
-            segments[-1][1].append(row)
-        else:
-            segments.append((category, [row]))
+    # 每頁裡連續同分類的列合成一張表格；換頁位置已經算好，直接指定「段落前換頁」，不靠 Word 自己斷
+    segments = []        # [(分類, 列, 是否從新的一頁開始)]
+    for page_index, rows in enumerate(pages):
+        for i, row in enumerate(rows):
+            if i and segments[-1][0] == row.category:
+                segments[-1][1].append(row)
+            else:
+                segments.append((row.category, [row], i == 0 and (page_index > 0 or break_on_first_table)))
 
     before = set(body)
-    first_table = True
-    for category, rows in segments:
-        table = doc.add_table(rows=1, cols=2)
+    for category, rows, new_page in segments:
+        table = doc.add_table(rows=1, cols=GRID_COLS)
         table.autofit = False
+        for column in table.columns:
+            column.width = Inches(usable_w / GRID_COLS)
         header_row = table.rows[0]
-        for cell in header_row.cells:
-            cell.width = Inches(col_w)
         _mark_row(header_row, 'w:cantSplit', 'w:tblHeader')
-        header_cell = header_row.cells[0].merge(header_row.cells[1])
+        header_cell = _merge_cells(header_row, 1)[0]
         header_cell.text = category
         set_cell_border(header_cell)
         for paragraph in header_cell.paragraphs:
             _tighten(paragraph, keep_with_next=True)
             paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            if first_table and break_on_first_table:
+            if new_page:
                 paragraph.paragraph_format.page_break_before = True
             for run in paragraph.runs:
                 set_font_kai(run)
                 run.font.bold = True
-        first_table = False
 
         for row in rows:
             photo_row = table.add_row()
             caption_row = table.add_row()
             _mark_row(photo_row, 'w:cantSplit')
             _mark_row(caption_row, 'w:cantSplit')
-            for col_idx in range(2):
-                for r in (photo_row, caption_row):
-                    r.cells[col_idx].width = Inches(col_w)
-                    set_cell_border(r.cells[col_idx])
+            photo_cells = _merge_cells(photo_row, len(row.items))
+            caption_cells = _merge_cells(caption_row, len(row.items))
 
-            for col_idx, item in enumerate(row):
-                paragraph = photo_row.cells[col_idx].paragraphs[0]
+            for item, photo_cell, caption_cell in zip(row.items, photo_cells, caption_cells):
+                set_cell_border(photo_cell)
+                photo_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER  # 同一列比例不同的照片，矮的放中間
+                set_cell_border(caption_cell)
+                paragraph = photo_cell.paragraphs[0]
                 _tighten(paragraph, keep_with_next=True)  # 照片與說明不分頁
                 paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
                 if item.source is not None:
@@ -859,7 +913,6 @@ def _add_photo_section(doc, main_table, photo_files, captions, warnings, rotatio
                 else:
                     set_font_kai(paragraph.add_run(f"[照片無法載入：{os.path.basename(item.path)}]"))
 
-                caption_cell = caption_row.cells[col_idx]
                 caption_cell.text = item.caption
                 for p in caption_cell.paragraphs:
                     _tighten(p)
@@ -3195,7 +3248,7 @@ class ReportGeneratorGUI:
             if not getattr(self, name).get().strip():
                 widget_set(getattr(self, name), value)
         if not any(getattr(self, name).get().strip() for name in self.REPORT_DATE_FIELDS):
-            for name, value in zip(self.REPORT_DATE_FIELDS, roc_date_parts()):
+            for name, value in zip(self.REPORT_DATE_FIELDS, roc_date_parts() * 2):   # 塔塔加有起、迄兩組
                 widget_set(getattr(self, name), value)
         self._refresh_tab_marks()
 

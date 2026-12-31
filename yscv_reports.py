@@ -24,7 +24,7 @@ import yscv_report_generator as g
 CHECKED_SYMBOL = 'F052'    # Wingdings 2：打勾的方框
 UNCHECKED_SYMBOL = 'F0A3'  # Wingdings 2：空的方框（和範本原本的方框相同）
 UNDERLINE_MIN_WIDTH = 12   # 填空線至少有幾個半形字寬
-PHOTO_MAX_HEIGHT_IN = 3.0  # 塔塔加／生態廁所：單張照片高度上限（吋）
+PHOTO_MAX_HEIGHT_IN = 2.8  # 塔塔加／生態廁所：單張照片高度上限（吋）；一頁剛好放得下標題列加 3 列照片
 CheckField = g.CheckField
 
 
@@ -153,6 +153,10 @@ def _picture_into_cell(cell, item, warnings=None):
     _clear_runs(paragraphs[0])
     paragraph = cell.paragraphs[0]
     g._tighten(paragraph, keep_with_next=True)
+    snap = OxmlElement('w:snapToGrid')      # 不貼齊文件格線，否則照片那一行的高度會被進位（最多多 0.25 吋）
+    snap.set(qn('w:val'), '0')
+    ppr = paragraph._p.get_or_add_pPr()
+    ppr.insert(list(ppr).index(ppr.find(qn('w:spacing'))), snap)
     paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
     if item.source is not None:
         paragraph.add_run().add_picture(item.source, width=Inches(item.img_w), height=Inches(item.img_h))
@@ -218,6 +222,32 @@ def _add_incident_records(paragraph_el, records):
         anchor = new
 
 
+def _fit_dates_on_one_line(cell):
+    """值勤日期那一格很窄：拿掉左右邊距、中文與數字之間的自動間距，「115年10月28日」才不會把「日」擠到下一行。"""
+    margins = OxmlElement('w:tcMar')
+    for side in ('left', 'right'):
+        el = OxmlElement(f'w:{side}')
+        el.set(qn('w:w'), '0')
+        el.set(qn('w:type'), 'dxa')
+        margins.append(el)
+    tcPr = cell._tc.get_or_add_tcPr()
+    v_align = tcPr.find(qn('w:vAlign'))      # 依 Word 的元素順序，tcMar 要在 vAlign 前面
+    tcPr.insert(list(tcPr).index(v_align) if v_align is not None else len(tcPr), margins)
+    for paragraph in cell.paragraphs:
+        ppr = paragraph._p.get_or_add_pPr()
+        for tag in ('w:autoSpaceDE', 'w:autoSpaceDN'):
+            for old in ppr.findall(qn(tag)):
+                ppr.remove(old)
+        following = next((i for i, el in enumerate(ppr) if el.tag in {qn(f'w:{t}') for t in (
+            'bidi', 'adjustRightInd', 'snapToGrid', 'spacing', 'ind', 'contextualSpacing', 'mirrorIndents',
+            'suppressOverlap', 'jc', 'textDirection', 'textAlignment', 'textboxTightWrap', 'outlineLvl', 'divId',
+            'cnfStyle', 'rPr', 'sectPr', 'pPrChange')}), len(ppr))
+        for offset, tag in enumerate(('w:autoSpaceDE', 'w:autoSpaceDN')):
+            el = OxmlElement(tag)
+            el.set(qn('w:val'), '0')
+            ppr.insert(following + offset, el)
+
+
 def build_tataka_report(template_path, data, photo_files, captions, output_path, rotations=None, crops=None):
     """依塔塔加保育宣導回報單範本產生報告並存檔，回傳警告訊息清單。"""
     data, captions = g.xml_safe_inputs(data, captions)
@@ -231,7 +261,10 @@ def build_tataka_report(template_path, data, photo_files, captions, output_path,
         _relax_height(table, row)
 
     _set_cell_lines(_cell(table, 1, 0), split_names(data['volunteer']))   # 每位志工一行
-    g._set_cell_value(_cell(table, 1, 1), f"{data['year']}年\n{data['month']}月{data['day']}日", center=True)
+    # 值勤日期和保育巡查的協勤日期同樣是「○年○月○日至○年○月○日」；這一格較窄，起日、至、迄日各一行
+    g._set_cell_value(_cell(table, 1, 1), '\n至\n'.join(
+        roc_date_text(*(data[f'{prefix}_{part}'] for part in DATE_PARTS)) for prefix in ('start', 'end')), center=True)
+    _fit_dates_on_one_line(_cell(table, 1, 1))
     g._set_cell_value(_cell(table, 1, 2), data['time_text'], center=True)
     weather = _cell(table, 1, 3)
     _rebuild(weather._tc.findall(qn('w:p'))[0], *[
@@ -283,6 +316,8 @@ def _add_tataka_photos(doc, table, photo_files, captions, warnings, rotations, c
         tr = copy.deepcopy(template_tr)
         anchor.addnext(tr)
         anchor = tr
+        for height in tr.findall(f".//{qn('w:trHeight')}"):   # 範本的列高下限（3 吋）會讓第 3 張照片擠不進同一頁
+            height.getparent().remove(height)
         g._mark_row(_RowProxy(tr), 'w:cantSplit')
         name, _, place = item.caption.partition(chr(10))
         left, right = (_Cell(tc, table) for tc in tr.tc_lst[:2])
@@ -567,6 +602,7 @@ def _combo(parent, values, width=10):
 
 class _FormGUI(g.ReportGeneratorGUI):
     """塔塔加、生態廁所共用的部分：未填欄位用 blank_fields 統一判斷。"""
+    END_DATE_OFFSET = 0     # 自動帶入的迄日是起日的幾天後
 
     def blank_fields(self, with_captions=False):
         """沒填的欄位 [(分頁, 欄位名稱)]；with_captions=True 時，沒填說明的照片也算（用來標分頁的 ●）。"""
@@ -609,6 +645,44 @@ class _FormGUI(g.ReportGeneratorGUI):
             return False
         return True
 
+    def _bind_end_date(self):
+        """起日填好之後，迄日自動帶入（使用者可以再改）。"""
+        self._end_auto = None      # 迄日目前是自動帶入的哪一天（使用者自己改過就不再自動更新）
+        for part in DATE_PARTS:
+            entry = getattr(self, f'start_{part}')
+            for sequence in ('<KeyRelease>', '<FocusOut>', '<<Paste>>', '<<Cut>>'):
+                entry.bind(sequence, self._sync_end_date, add='+')
+
+    def _start_date(self):
+        """起日轉成 datetime（年可以是民國年或西元年）；還沒填好或不是有效日期回傳 None。"""
+        try:
+            year, month, day = (int(getattr(self, f'start_{part}').get()) for part in DATE_PARTS)
+            return g.datetime(year + (g.ROC_YEAR_OFFSET if year < g.ROC_YEAR_OFFSET else 0), month, day), year
+        except ValueError:
+            return None
+
+    def _sync_end_date(self, _event=None):
+        """起日是有效日期時，迄日是空白、或還是上次自動帶入的值，就跟著改（起日加 END_DATE_OFFSET 天）。"""
+        parsed = self._start_date()
+        if parsed is None:
+            return
+        start, typed_year = parsed
+        nxt = start + g.timedelta(days=self.END_DATE_OFFSET)
+        roc = typed_year < g.ROC_YEAR_OFFSET
+        value = (str(nxt.year - g.ROC_YEAR_OFFSET if roc else nxt.year), str(nxt.month), str(nxt.day))
+        current = tuple(getattr(self, f'end_{part}').get().strip() for part in DATE_PARTS)
+        if current != ('', '', '') and current != self._end_auto:
+            return              # 使用者自己填過迄日，不要蓋掉
+        for part, text in zip(DATE_PARTS, value):
+            g.widget_set(getattr(self, f'end_{part}'), text)
+        self._end_auto = value
+        self.status_label.config(text=f"已自動帶入迄日：{value[0]}年{value[1]}月{value[2]}日，需要的話請直接修改")
+        self._refresh_tab_marks()
+
+    def _clear_widgets(self):
+        super()._clear_widgets()
+        self._end_auto = None
+
 
 class TatakaReportGUI(_FormGUI):
     REPORT_ID = 'tataka'
@@ -626,9 +700,9 @@ class TatakaReportGUI(_FormGUI):
     PHOTO_HEADING = '相片記錄'
     PHOTO_PANEL_MIN_WIDTH = 560
     CAPTION_LABELS = ('名稱：', '詳細地點：')
-    ENTRY_FIELDS = ['year', 'month', 'day', 'volunteer', 'time_text', 'weather', 'guide_booked', 'guide_walkin',
+    REPORT_DATE_FIELDS = tuple(f'{prefix}_{part}' for prefix in ('start', 'end') for part in ('year', 'month', 'day'))
+    ENTRY_FIELDS = [*REPORT_DATE_FIELDS, 'volunteer', 'time_text', 'weather', 'guide_booked', 'guide_walkin',
                     'center_on', 'center_text', 'other_on', 'other_text', 'incident', 'incident_text']
-    REPORT_DATE_FIELDS = ('year', 'month', 'day')
     FIELD_TAB = {'facility': TAB_OPINION, 'visitors': TAB_OPINION, 'reflection': TAB_REFLECT,
                  'questions': TAB_REFLECT}
     FIELD_NAMES = {'facility': '園區設施現況及改善意見', 'visitors': '遊客意見', 'reflection': '值勤心得',
@@ -668,16 +742,21 @@ class TatakaReportGUI(_FormGUI):
         ttk.Label(frame, text="2. 值勤日期:", style='Field.TLabel').grid(row=2, column=0, sticky=tk.W, pady=5)
         date_frame = ttk.Frame(frame)
         date_frame.grid(row=2, column=1, sticky=tk.W, padx=5)
-        self._date_entries(date_frame)
-        ttk.Label(frame, text="3. 時間:", style='Field.TLabel').grid(row=3, column=0, sticky=tk.W, pady=5)
+        self._date_entries(date_frame, 'start_')
+        ttk.Label(date_frame, text="至").pack(side=tk.LEFT, padx=g.DATE_RANGE_PADX)
+        self._date_entries(date_frame, 'end_')
+        self._bind_end_date()
+        ttk.Label(frame, text="只有一天的話，迄日會自動跟著起日；兩天以上請直接修改迄日", style='Hint.TLabel').grid(
+            row=3, column=1, sticky=tk.W, padx=5)
+        ttk.Label(frame, text="3. 時間:", style='Field.TLabel').grid(row=4, column=0, sticky=tk.W, pady=5)
         time_frame = ttk.Frame(frame)
-        time_frame.grid(row=3, column=1, sticky=tk.W, padx=5)
+        time_frame.grid(row=4, column=1, sticky=tk.W, padx=5)
         self.time_text = ttk.Entry(time_frame, width=24)
         self.time_text.pack(side=tk.LEFT)
         ttk.Label(time_frame, text="例如 09:00～16:00", style='Hint.TLabel').pack(side=tk.LEFT, padx=8)
-        ttk.Label(frame, text="4. 天氣:", style='Field.TLabel').grid(row=4, column=0, sticky=tk.W, pady=5)
+        ttk.Label(frame, text="4. 天氣:", style='Field.TLabel').grid(row=5, column=0, sticky=tk.W, pady=5)
         self.weather = _combo(frame, ('',) + TATAKA_WEATHERS, width=8)
-        self.weather.grid(row=4, column=1, sticky=tk.W, padx=5)
+        self.weather.grid(row=5, column=1, sticky=tk.W, padx=5)
 
     def _service_tab(self, notebook):
         frame = self._tab_frame(notebook, self.TAB_SERVICE)
@@ -713,12 +792,28 @@ class TatakaReportGUI(_FormGUI):
         self.incident_text = IncidentList(frame)
         self.incident_text.grid(row=7, column=1, sticky=(tk.W, tk.E), padx=5, pady=2)
 
+    @staticmethod
+    def _read_draft(draft):
+        """舊草稿只有一個值勤日期（year、month、day）：當成同一天的起日與迄日。"""
+        data = g.ReportGeneratorGUI._read_draft(draft)
+        fields = data['fields']
+        if not any(name in fields for name in TatakaReportGUI.REPORT_DATE_FIELDS):
+            data['fields'] = dict(fields, **{f'{prefix}_{part}': fields[part] for prefix in ('start', 'end')
+                                             for part in DATE_PARTS if part in fields})
+        return data
+
+    def _fill_report_date(self):
+        super()._fill_report_date()
+        start, end = (tuple(getattr(self, f'{prefix}_{part}').get().strip() for part in DATE_PARTS)
+                      for prefix in ('start', 'end'))
+        self._end_auto = end if start == end else None      # 起迄同一天：改起日時迄日跟著改
+
     def blank_fields(self, with_captions=False):
         found = []
         basic = g.TAB_BASIC
         if not self.volunteer.get().strip():
             found.append((basic, '志工姓名'))
-        if any(not getattr(self, n).get().strip() for n in ('year', 'month', 'day')):
+        if any(not getattr(self, n).get().strip() for n in self.REPORT_DATE_FIELDS):
             found.append((basic, '值勤日期'))
         if not self.time_text.get().strip():
             found.append((basic, '時間'))
@@ -736,8 +831,13 @@ class TatakaReportGUI(_FormGUI):
 
     def collect_data(self):
         self._commit_caption()
-        if not self._valid_date():
-            return None, "「值勤日期」不是有效的日期，請檢查"
+        for label, prefix in (("值勤日期（起）", 'start_'), ("值勤日期（迄）", 'end_')):
+            if not self._valid_date(prefix):
+                return None, f"「{label}」不是有效的日期，請檢查"
+        start, end = (tuple(int(getattr(self, f'{prefix}_{part}').get()) for part in DATE_PARTS)
+                      for prefix in ('start', 'end'))
+        if start > end:
+            return None, "值勤日期的起日不可晚於迄日"
         data = {name: getattr(self, name).get().strip() for name in self.ENTRY_FIELDS}
         for key, widget in self.text_fields.items():
             data[key] = widget.get('1.0', tk.END).strip()
@@ -745,7 +845,7 @@ class TatakaReportGUI(_FormGUI):
 
     def _name_parts(self, fields):
         try:
-            date = f"{int(fields['year'])}{int(fields['month']):02d}{int(fields['day']):02d}"
+            date = g.roc_date_range(fields)
         except (KeyError, ValueError):
             date = ''
         return date, g.name_label(fields.get('volunteer', ''))
@@ -781,6 +881,7 @@ class EcoToiletReportGUI(_FormGUI):
     ENTRY_FIELDS = list(g.ENTRY_FIELDS) + TOILET_FIELD_NAMES
     REPORT_DATE_FIELDS = g.REPORT_DATE_FIELDS
     DEFAULT_FIELDS = {'location': ECO_DEFAULT_LOCATION}
+    END_DATE_OFFSET = 1     # 勤務是兩天
     FIELD_TAB = {'nature': TAB_NATURE, 'environment': TAB_NATURE, 'reflection': TAB_REFLECT}
     FIELD_NAMES = {'nature': '二、自然資源狀況', 'environment': '三、環境清理及遊客宣導情形',
                    'reflection': '四、協勤心得與建議'}
@@ -790,7 +891,6 @@ class EcoToiletReportGUI(_FormGUI):
 
     def build_tabs(self, notebook):
         self.create_basic_info_tab(notebook)
-        self._end_auto = None      # 迄日目前是自動帶入的哪一天（使用者自己改過就不再自動更新）
         self._setup_two_day_duty()
         for prefix, name in TOILETS:
             self._toilet_tab(notebook, prefix, name)
@@ -807,40 +907,7 @@ class EcoToiletReportGUI(_FormGUI):
         frame = self._tab_frames[g.TAB_BASIC]
         ttk.Label(frame, text="兩天的勤務：填好協勤日期的起日，迄日會自動帶入隔天（可自行修改）", style='Hint.TLabel').grid(
             row=4, column=1, sticky=tk.W, padx=5)
-        for part in DATE_PARTS:
-            entry = getattr(self, f'start_{part}')
-            for sequence in ('<KeyRelease>', '<FocusOut>', '<<Paste>>', '<<Cut>>'):
-                entry.bind(sequence, self._sync_end_date, add='+')
-
-    def _start_date(self):
-        """起日轉成 datetime（年可以是民國年或西元年）；還沒填好或不是有效日期回傳 None。"""
-        try:
-            year, month, day = (int(getattr(self, f'start_{part}').get()) for part in DATE_PARTS)
-            return g.datetime(year + (g.ROC_YEAR_OFFSET if year < g.ROC_YEAR_OFFSET else 0), month, day), year
-        except ValueError:
-            return None
-
-    def _sync_end_date(self, _event=None):
-        """起日是有效日期時，迄日是空白、或還是上次自動帶入的值，就改成起日的隔天。"""
-        parsed = self._start_date()
-        if parsed is None:
-            return
-        start, typed_year = parsed
-        nxt = start + g.timedelta(days=1)
-        roc = typed_year < g.ROC_YEAR_OFFSET
-        value = (str(nxt.year - g.ROC_YEAR_OFFSET if roc else nxt.year), str(nxt.month), str(nxt.day))
-        current = tuple(getattr(self, f'end_{part}').get().strip() for part in DATE_PARTS)
-        if current != ('', '', '') and current != self._end_auto:
-            return              # 使用者自己填過迄日，不要蓋掉
-        for part, text in zip(DATE_PARTS, value):
-            g.widget_set(getattr(self, f'end_{part}'), text)
-        self._end_auto = value
-        self.status_label.config(text=f"已自動帶入迄日：{value[0]}年{value[1]}月{value[2]}日（隔天），需要的話請直接修改")
-        self._refresh_tab_marks()
-
-    def _clear_widgets(self):
-        super()._clear_widgets()
-        self._end_auto = None
+        self._bind_end_date()
 
     def _add_toilet_icons(self, notebook):
         """兩座廁所的分頁標籤前面放廁所圖示（找不到彩色表情符號字型就不放，標籤文字不變）。"""

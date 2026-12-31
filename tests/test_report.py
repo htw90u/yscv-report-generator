@@ -163,8 +163,29 @@ def make_item(w, h, caption='c', fit=3.4, max_h=4.7):
     return item
 
 
+def plan(categories, page_h=10.4, start_y=0.0):
+    return g.plan_pages(categories, page_h, start_y, TABLE_W, 4.7)
+
+
+def captions_of(pages):
+    return [[p.caption for p in row.items] for page in pages for row in page]
+
+
+def page_height(page):
+    """一頁實際用掉的高度：每段分類的標題列與間隔、說明文字、照片。"""
+    used, last = 0.0, None
+    for row in page:
+        if row.category != last:
+            used += g.HEADER_H + (g.SPACER_H if last is not None else 0.0)
+            last = row.category
+        used += row.text_h + max(p.img_h for p in row.items)
+    return used
+
+
+TABLE_W = 7.2     # 每格一半是 3.6，扣掉邊距剛好 3.4
+
+
 class LayoutTest(unittest.TestCase):
-    LINE_CHARS = 20
     PAGE_H = 10.4
 
     def test_landscape_fits_cell_width(self):
@@ -181,51 +202,59 @@ class LayoutTest(unittest.TestCase):
 
     def test_rows_follow_the_users_order_and_never_mix_orientations(self):
         spec = [(4, 3), (3, 4), (4, 3), (4, 3), (3, 4), (3, 4), (3, 4), (4, 3)]  # 橫 直 橫 橫 直 直 直 橫
-        items = [make_item(w, h, caption=str(i)) for i, (w, h) in enumerate(spec)]
-        plan = [r for _, r in g.plan_layout({'a': items}, self.PAGE_H * 5, 0, self.LINE_CHARS)]
-        self.assertEqual([[p.caption for p in r] for r in plan],
-                         [['0'], ['1'], ['2', '3'], ['4', '5'], ['6'], ['7']])
-        self.assertEqual([p.caption for r in plan for p in r], [str(i) for i in range(8)])  # 順序完全沒變
-        for row in plan:
-            self.assertLessEqual(len(row), 2)
-            self.assertEqual(len({p.landscape for p in row}), 1)  # 同一列同方向
+        rows = captions_of(plan({'a': [make_item(w, h, caption=str(i)) for i, (w, h) in enumerate(spec)]}))
+        self.assertEqual([c for r in rows for c in r], [str(i) for i in range(8)])       # 順序完全沒變
+        self.assertEqual(rows, [['0'], ['1'], ['2', '3'], ['4', '5', '6'], ['7']])       # 三張直式並排，不留落單的一張
 
-    def test_categories_are_never_interleaved(self):
-        # a 的第 3 列在 12 吋頁高放不下，換頁後才排；就算這頁剩下的空間放得下 b 的列，也不能插進去
-        a = [make_item(3, 4) for _ in range(6)]
-        b = [make_item(2, 1) for _ in range(2)]
-        seq = g.plan_layout({'a': a, 'b': b}, 12.0, 0, self.LINE_CHARS)
-        self.assertEqual([c for c, _ in seq], ['a', 'a', 'a', 'b'])
-
-    def test_each_category_is_contiguous_for_many_shapes(self):
+    def test_many_shapes_keep_order_orientation_categories_and_page_height(self):
         import random
         rnd = random.Random(7)
-        for _ in range(40):
-            cats = {name: [make_item(*rnd.choice([(4, 3), (3, 4), (2, 1), (1, 3)]), caption='c' * rnd.randint(0, 40))
-                           for _ in range(rnd.randint(0, 7))] for name in 'abcde'}
-            seq = g.plan_layout(cats, rnd.choice([9.0, 10.4, 12.0]), rnd.choice([0, 0.45]), self.LINE_CHARS)
-            order = [c for c, _ in seq]
-            seen = []
-            for c in order:
-                if not seen or seen[-1] != c:
-                    seen.append(c)
-            self.assertEqual(seen, sorted(set(order)), order)  # 每個分類只出現一段，且依原順序
-            self.assertEqual(sum(len(r) for _, r in seq), sum(len(v) for v in cats.values()))
+        for _ in range(60):
+            cats = {name: [make_item(*rnd.choice([(4, 3), (3, 4), (2, 1), (1, 3), (9, 16)]),
+                                     caption=f'{name}{i}' + 'c' * rnd.randint(0, 80))
+                           for i in range(rnd.randint(0, 7))] for name in 'abcde'}
+            page_h, start_y = rnd.choice([9.0, 10.4, 12.0]), rnd.choice([0, 0.45])
+            pages = plan(cats, page_h, start_y)
+            self.assertEqual([c for r in captions_of(pages) for c in r],
+                             [p.caption for items in cats.values() for p in items])      # 順序與分類都沒被打散
+            for n, page in enumerate(pages):
+                self.assertLessEqual(page_height(page) + (0 if n else start_y), page_h + 1e-6)
+                for row in page:
+                    self.assertEqual(len({p.landscape for p in row.items}), 1)           # 同一列同方向
+                    self.assertLessEqual(len(row.items), 2 if row.items[0].landscape else 3)
+                    for p in row.items:
+                        self.assertAlmostEqual(p.img_w / p.img_h, p.px_w / p.px_h)       # 比例不變
+                        self.assertLessEqual(p.img_w, row.fit_width + 1e-6)              # 不超出儲存格
 
-    def test_no_gap_fill_order_is_never_changed_to_pack_pages(self):
-        # 直式列放不下的空隙，不會拿後面的橫式列補位：版面順序＝使用者排的順序
-        items = [make_item(3, 4, caption=f'p{i}') for i in range(6)] + [make_item(2, 1, caption='land')]
-        seq = g.plan_layout({'a': items}, 12.0, 0, self.LINE_CHARS)
-        flat = [p.caption for _, r in seq for p in r]
-        self.assertEqual(flat, ['p0', 'p1', 'p2', 'p3', 'p4', 'p5', 'land'])
+    def test_row_that_almost_fits_is_pulled_onto_the_page(self):
+        # 橫 2 列＋直 1 列：照原本大小會超過一頁，差一點放不下的那列以前會整列推到下一頁
+        items = [make_item(4, 3) for _ in range(4)] + [make_item(3, 4) for _ in range(2)]
+        self.assertGreater(sum(r.preferred + r.text_h for r in plan({'a': items})[0]) + g.HEADER_H, self.PAGE_H)
+        self.assertEqual(len(plan({'a': items})), 1)
 
-    def test_photos_are_never_shrunk_to_squeeze_onto_a_page(self):
-        # 4 列橫式在 10.4 吋放不下第 4 列：換頁，而不是縮小照片；每張照片都維持寬度填滿儲存格
-        items = [make_item(4, 3) for _ in range(8)]
-        plan = [r for _, r in g.plan_layout({'a': items}, 10.4, 0, self.LINE_CHARS)]
-        self.assertEqual(len(plan), 4)
+    def test_pages_before_the_last_are_filled(self):
+        spec = [(3, 4)] * 5 + [(4, 3)] * 4 + [(9, 16)] * 3 + [(16, 9)] * 3 + [(3, 4)] * 6
+        pages = plan({'a': [make_item(w, h) for w, h in spec]})
+        self.assertGreater(len(pages), 2)
+        for page in pages[:-1]:
+            self.assertLess(self.PAGE_H - page_height(page), 0.5)
+
+    def test_photos_are_not_shrunk_when_there_is_no_need(self):
+        items = [make_item(4, 3) for _ in range(4)]                  # 只有一頁、放得下：維持填滿儲存格寬度
+        plan({'a': items})
         self.assertTrue(all(abs(p.img_w - 3.4) < 1e-9 for p in items))
-        self.assertTrue(all(abs(p.img_h - 3.4 * 0.75) < 1e-9 for p in items))
+
+    def test_oversized_caption_still_gets_a_page(self):
+        pages = plan({'a': [make_item(4, 3, caption='長' * 2000), make_item(3, 4)]})
+        self.assertEqual(sum(len(r.items) for page in pages for r in page), 2)
+        self.assertEqual(plan({'a': []}), [])
+
+    def test_large_report_is_planned_quickly(self):
+        import time
+        shapes = [(16, 9)] * 80 + [(3, 4)] * 80 + [(4, 1)] * 40
+        started = time.perf_counter()
+        plan({'a': [make_item(w, h) for w, h in shapes]})
+        self.assertLess(time.perf_counter() - started, 5)
 
     def test_small_pixel_photos_are_zoomed_in_to_fill_the_cell(self):
         small = make_item(40, 30)            # 像素很少的照片也要放大到填滿儲存格寬度
@@ -271,18 +300,16 @@ class ReportPhotoOrderTest(unittest.TestCase):
             # 每張各自成列（相鄰兩張方向都不同或各自落單）：第 4、5 張（橫、正方＝橫式）才會並排
             tables = Document(out).tables
             photo_rows = [r for tb in tables[1:] for r in tb.rows[1:]]
-            counts = [sum(1 for c in r.cells if c._tc.xpath('.//w:drawing') ) for r in photo_rows]
+            counts = [len(r._tr.xpath('.//w:drawing')) for r in photo_rows]
             self.assertEqual([n for n in counts if n], [1, 1, 1, 2])  # 說明列沒有圖片，略過
 
 
 class OrderKeptTest(unittest.TestCase):
     def test_user_order_is_kept(self):
         items = [make_item(4, 3, caption=f'L{i}') for i in range(4)]
-        rows = [r for _, r in g.plan_layout({'a': items}, 30, 0, 20)]
-        self.assertEqual([[p.caption for p in r] for r in rows], [['L0', 'L1'], ['L2', 'L3']])
+        self.assertEqual(captions_of(plan({'a': items}, 30)), [['L0', 'L1'], ['L2', 'L3']])
         items.reverse()  # 使用者把順序調換 -> 版面跟著變
-        rows = [r for _, r in g.plan_layout({'a': items}, 30, 0, 20)]
-        self.assertEqual([[p.caption for p in r] for r in rows], [['L3', 'L2'], ['L1', 'L0']])
+        self.assertEqual(captions_of(plan({'a': items}, 30)), [['L3', 'L2'], ['L1', 'L0']])
 
 
 class DocumentStructureTest(BuildReportTest):

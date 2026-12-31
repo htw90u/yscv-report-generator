@@ -65,7 +65,7 @@ python build_exe.py                          # 打包（先 pip install pyinstal
 ## 發行流程
 
 1. 改 `VERSION`，更新 README／說明書／skill 的範例與內容，測試通過後 commit。
-2. 打同名 annotated tag（例如 `v1.2`）。
+2. 打同名 annotated tag（例如 `v1.3`）。
 3. `python build_exe.py`：產生 zip 與 SHA-256，並確認 .exe 能開啟。
 4. 使用者手動推送、在 GitHub 建立 Release（上傳 zip、附 SHA-256）、上傳 VirusTotal，再把掃描結果補進 Release 說明。
 5. 發行包只包含：執行檔資料夾、`使用說明.pdf`、`README.md`、`LICENSE`；zip 檔名維持英文。

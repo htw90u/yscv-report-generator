@@ -14,7 +14,7 @@ from PIL import Image
 from docx import Document
 from docx.oxml.ns import qn
 
-from _common import TATAKA_TEMPLATE, ECO_TEMPLATE
+from _common import FakeWord, TATAKA_TEMPLATE, ECO_TEMPLATE
 import yscv_report_generator as g
 import yscv_reports as r
 
@@ -304,7 +304,7 @@ class FormGuiTest(unittest.TestCase):
             self.confirm_calls.append(message)
             return True
 
-        def fake_pdf(docx, pdf):
+        def fake_pdf(docx, pdf, word=None):
             self.pdf_calls.append((docx, pdf))
             with open(pdf, 'wb') as f:
                 f.write(b'%PDF-fake')
@@ -312,6 +312,7 @@ class FormGuiTest(unittest.TestCase):
         for p in (mock.patch.object(messagebox, 'showerror', lambda t, m: self.shown.append(('err', m))),
                   mock.patch.object(messagebox, 'showinfo', lambda t, m: self.shown.append(('info', m))),
                   mock.patch.object(g, 'export_pdf', fake_pdf),
+                  mock.patch.object(g, 'WordSession', FakeWord),
                   mock.patch.object(g, 'open_file', lambda path: None),
                   mock.patch.object(messagebox, 'askyesno', fake_confirm)):
             p.start()

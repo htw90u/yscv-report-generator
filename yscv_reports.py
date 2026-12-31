@@ -603,6 +603,7 @@ def _combo(parent, values, width=10):
 class _FormGUI(g.ReportGeneratorGUI):
     """塔塔加、生態廁所共用的部分：未填欄位用 blank_fields 統一判斷。"""
     END_DATE_OFFSET = 0     # 自動帶入的迄日是起日的幾天後
+    CHOOSE_PORTRAIT_PER_ROW = False
 
     def blank_fields(self, with_captions=False):
         """沒填的欄位 [(分頁, 欄位名稱)]；with_captions=True 時，沒填說明的照片也算（用來標分頁的 ●）。"""

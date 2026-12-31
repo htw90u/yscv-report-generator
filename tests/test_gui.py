@@ -12,7 +12,7 @@ from unittest import mock
 from PIL import Image
 from docx import Document
 
-from _common import TEMPLATE
+from _common import FakeWord, TEMPLATE
 import yscv_report_generator as g
 from test_report import unique_cells
 
@@ -23,6 +23,7 @@ def style_lookup(root, style_name, option, state=None):
     return ttk.Style(root).lookup(style_name, option, state or [])
 
 
+_REAL_WORD_SESSION = g.WordSession
 _REAL_EXPORT_PDF = g.export_pdf  # setUp 會把 g.export_pdf 換成假的，這裡留一份真的給「沒有 Word」的測試用
 
 
@@ -48,7 +49,7 @@ class GuiTest(unittest.TestCase):
             return True
 
 
-        def fake_pdf(docx, pdf):
+        def fake_pdf(docx, pdf, word=None):
             self.pdf_calls.append((docx, pdf))
             with open(pdf, 'wb') as f:
                 f.write(b'%PDF-fake')
@@ -57,6 +58,7 @@ class GuiTest(unittest.TestCase):
             mock.patch.object(messagebox, 'showerror', lambda t, m: self.shown.append(('err', m))),
             mock.patch.object(messagebox, 'showinfo', lambda t, m: self.shown.append(('info', m))),
             mock.patch.object(g, 'export_pdf', fake_pdf),
+            mock.patch.object(g, 'WordSession', FakeWord),      # 不真的開 Word
             mock.patch.object(messagebox, 'askyesno', fake_confirm),
         ):
             p.start()
@@ -135,7 +137,7 @@ class GuiTest(unittest.TestCase):
         self.fill_dates()
         out = os.path.join(self.tmp.name, 'o.docx')
 
-        def boom(docx, pdf):
+        def boom(docx, pdf, word=None):
             raise RuntimeError('沒有 Word')
 
         with mock.patch.object(filedialog, 'asksaveasfilename', lambda **k: out), \
@@ -956,6 +958,29 @@ class GuiTest(unittest.TestCase):
             json.dump(data, f)
         self._load_draft_from(draft)  # 不會出錯，也沒有任何效果
         self.assertFalse(hasattr(self.app, 'default_caption'))
+
+    def test_word_is_closed_when_generating_is_cancelled(self):
+        self.fill_dates()
+        opened, closed = FakeWord.opened, FakeWord.closed
+        with mock.patch.object(filedialog, 'asksaveasfilename', lambda **k: ''):
+            self.app.generate_report()                                    # 存檔視窗按取消：預先開的 Word 要關掉
+        self.assertEqual((FakeWord.opened - opened, FakeWord.closed - closed), (1, 1))
+        self.assertIsNone(self.app._word)
+
+    def test_portrait_per_row_choice_is_remembered_and_used(self):
+        self.assertEqual(self.app.portrait_per_row, 3)                    # 預設 3 張並排
+        self.assertEqual(self.app.portrait_box.get(), '3 張')
+        self.app.portrait_box.set('2 張')
+        self.app.portrait_box.event_generate('<<ComboboxSelected>>')
+        self.root.update()
+        self.assertEqual(self.app.portrait_per_row, 2)
+        self.assertEqual(g.load_portrait_per_row(self.settings), 2)       # 下次開啟沿用
+        with mock.patch.object(g, 'build_report', return_value=[]) as build:
+            self.app.make_report({}, {}, {}, 'x.docx')
+        self.assertEqual(build.call_args.args[-2], 2)
+        for bad in (5, '2', True, None, [2]):                             # 設定檔被亂改就用預設
+            g.save_settings(self.settings, portrait_per_row=bad)
+            self.assertEqual(g.load_portrait_per_row(self.settings), 3)
 
     def test_photo_tab_has_one_hint_line(self):
         hints = [w for w in self._all_widgets(self.root)
@@ -1840,7 +1865,8 @@ class GuiTest(unittest.TestCase):
         from docx import Document
         docx = os.path.join(self.tmp.name, 'a.docx')
         Document().save(docx)
-        with mock.patch.object(g, '_PDF_SCRIPT', g._PDF_SCRIPT.replace('Word.Application', 'Word.ApplicationNotInstalled')):
+        with mock.patch.object(g, 'WordSession', _REAL_WORD_SESSION), \
+                mock.patch.object(g, '_WORD_SCRIPT', g._WORD_SCRIPT.replace('Word.Application', 'Word.ApplicationNotInstalled')):
             with self.assertRaises(RuntimeError) as ctx:
                 _REAL_EXPORT_PDF(docx, os.path.join(self.tmp.name, 'a.pdf'))
         message = str(ctx.exception)
@@ -1859,7 +1885,7 @@ class GuiTest(unittest.TestCase):
         self.fill_dates()
         out = os.path.join(self.tmp.name, 'o.docx')
 
-        def no_word(docx, pdf):
+        def no_word(docx, pdf, word=None):
             raise RuntimeError(g._describe_pdf_failure(b'Retrieving the COM class factory ... 80040154'))
 
         with mock.patch.object(filedialog, 'asksaveasfilename', lambda **k: out),                 mock.patch.object(g, 'export_pdf', no_word),                 mock.patch.object(g, 'open_file', lambda path: None):

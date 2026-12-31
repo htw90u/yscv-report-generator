@@ -364,6 +364,7 @@ class LauncherUpdateTest(unittest.TestCase):
         self.root.update()
         self.assertIsNone(launcher.check_button)
         self.assertIsNone(launcher.auto_check_button)
+        launcher._apply_strip_alignment()                 # 沒有這兩個元件時，延後執行的對齊不能出錯
         self.assertFalse(self.banner_visible(launcher))
         self.assertFalse(launcher.check_updates(manual=True))
         self.assertEqual(self.server.requests, [])

@@ -2,6 +2,7 @@
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from PIL import Image
 from docx import Document
@@ -163,23 +164,15 @@ def make_item(w, h, caption='c', fit=3.4, max_h=4.7):
     return item
 
 
-def plan(categories, page_h=10.4, start_y=0.0):
-    return g.plan_pages(categories, page_h, start_y, TABLE_W, 4.7)
+def plan(categories, page_h=10.4, start_y=0.0, **kwargs):
+    return g.plan_pages(categories, page_h, start_y, TABLE_W, 4.7, **kwargs)
 
 
 def captions_of(pages):
     return [[p.caption for p in row.items] for page in pages for row in page]
 
 
-def page_height(page):
-    """一頁實際用掉的高度：每段分類的標題列與間隔、說明文字、照片。"""
-    used, last = 0.0, None
-    for row in page:
-        if row.category != last:
-            used += g.HEADER_H + (g.SPACER_H if last is not None else 0.0)
-            last = row.category
-        used += row.text_h + max(p.img_h for p in row.items)
-    return used
+page_height = g.page_height
 
 
 TABLE_W = 7.2     # 每格一半是 3.6，扣掉邊距剛好 3.4
@@ -225,6 +218,22 @@ class LayoutTest(unittest.TestCase):
                     for p in row.items:
                         self.assertAlmostEqual(p.img_w / p.img_h, p.px_w / p.px_h)       # 比例不變
                         self.assertLessEqual(p.img_w, row.fit_width + 1e-6)              # 不超出儲存格
+
+    def test_portraits_per_row_follow_the_choice(self):
+        def sizes(count, per_row):
+            pages = plan({'a': [make_item(3, 4) for _ in range(count)]}, portrait_per_row=per_row)
+            return sorted((len(r.items) for page in pages for r in page), reverse=True)
+        self.assertEqual([sizes(n, 3) for n in (1, 2, 3, 4, 5, 6)], [[1], [2], [3], [2, 2], [3, 2], [3, 3]])   # 不留落單的一張
+        self.assertEqual([sizes(n, 2) for n in (1, 2, 3, 4, 5)], [[1], [2], [2, 1], [2, 2], [2, 2, 1]])
+
+    def test_photos_continue_right_after_the_text(self):
+        items = [make_item(4, 3) for _ in range(6)]
+        pages = plan({'a': items}, start_y=0.45, text_y=1.0)
+        self.assertTrue(pages[0])                                    # 文字只占 1 吋：照片接在同一頁
+        self.assertLessEqual(page_height(pages[0]) + 1.45, self.PAGE_H + 1e-6)
+        pages = plan({'a': items}, start_y=0.45, text_y=9.5)
+        self.assertEqual(pages[0], [])                               # 剩不到一列照片的高度：從新的一頁開始
+        self.assertEqual(sum(len(r.items) for page in pages for r in page), 6)
 
     def test_row_that_almost_fits_is_pulled_onto_the_page(self):
         # 橫 2 列＋直 1 列：照原本大小會超過一頁，差一點放不下的那列以前會整列推到下一頁
@@ -310,6 +319,79 @@ class OrderKeptTest(unittest.TestCase):
         self.assertEqual(captions_of(plan({'a': items}, 30)), [['L0', 'L1'], ['L2', 'L3']])
         items.reverse()  # 使用者把順序調換 -> 版面跟著變
         self.assertEqual(captions_of(plan({'a': items}, 30)), [['L3', 'L2'], ['L1', 'L0']])
+
+
+class ParallelPhotoTest(unittest.TestCase):
+    def test_order_failures_and_fast_decoding(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = []
+            for i in range(12):
+                path = os.path.join(d, f'{i}.jpg')
+                Image.new('RGB', (4000, 3000) if i % 2 else (3000, 4000), (i * 20, 0, 0)).save(path)
+                paths.append(path)
+            with open(paths[5], 'wb') as f:
+                f.write(b'broken')
+            warnings = []
+            items = g._load_photos({'a': paths}, {'a': {paths[3]: '說明'}}, 3.4, 4.7, warnings)['a']
+            self.assertEqual([p.path for p in items], paths)                     # 同時處理，順序不變
+            self.assertEqual([i for i, p in enumerate(items) if p.failed], [5])
+            self.assertEqual((len(warnings), items[3].caption), (1, '說明'))
+            for i, item in enumerate(items):
+                if i != 5:
+                    self.assertEqual((item.px_w, item.px_h), (1200, 900) if i % 2 else (1200, 1600))
+                    self.assertLess(abs(Image.open(item.source).getpixel((5, 5))[0] - i * 20), 4)   # 沒有拿錯照片
+
+
+class PhotoSectionPositionTest(unittest.TestCase):
+    """「九、服勤照片」接在文字後面，不留大片空白。"""
+
+    def heading_breaks(self, measure, count=2):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'a.png')
+            Image.new('RGB', (400, 300), 'red').save(path)
+            data = dict.fromkeys(g.FIELD_NAMES, '')
+            data.update(dict.fromkeys(('year', 'month', 'day', 'start_year', 'start_month', 'start_day', 'end_year',
+                                       'end_month', 'end_day', 'personnel', 'location'), '1'))
+            files = {c: [] for c in g.PHOTO_CATEGORIES}
+            files['其他'] = [path] * count
+            out = os.path.join(d, 'o.docx')
+            g.build_report(TEMPLATE, data, files, {}, out, measure=measure)
+            heading = next(p for p in Document(out).paragraphs if '九、服勤照片' in p.text)
+            fmt = heading.paragraph_format
+            self.gap = (fmt.space_before.pt if fmt.space_before else 0) / 72
+            return bool(fmt.page_break_before)
+
+    def test_break_only_when_the_photos_do_not_fit(self):
+        self.assertFalse(self.heading_breaks(lambda doc: lambda: 3.0))       # 文字在 3 吋處結束：同一頁接著放
+        self.assertTrue(self.heading_breaks(lambda doc: lambda: 10.5))       # 已經到頁尾
+        self.assertTrue(self.heading_breaks(lambda doc: lambda: None))       # 量不到（沒有 Word）
+        self.assertTrue(self.heading_breaks(None))
+
+    def test_heading_is_the_last_paragraph_when_measured(self):
+        seen = []
+        self.heading_breaks(lambda doc: seen.append(doc.paragraphs[-1].text) or (lambda: 3.0))
+        self.assertEqual(seen, ['九、服勤照片'])
+
+    def test_blank_line_between_text_and_heading(self):
+        self.heading_breaks(lambda doc: lambda: 3.0)
+        self.assertAlmostEqual(self.gap, g.MAX_TEXT_GAP, places=2)   # 照片下面還很空：最多空兩行
+        self.heading_breaks(lambda doc: lambda: 3.0, count=20)
+        self.assertGreaterEqual(self.gap, g.TEXT_GAP - 0.01)         # 照片排滿也至少空一行
+        self.assertLessEqual(self.gap, g.MAX_TEXT_GAP + 0.01)
+        self.heading_breaks(lambda doc: lambda: 0.5)
+        self.assertEqual(self.gap, 0)                                # 標題本來就在頁首：不用空行
+
+    def test_word_failures_are_reported_without_hanging(self):
+        script = g._WORD_SCRIPT.replace('Word.Application', 'Word.ApplicationNotInstalled')
+        with mock.patch.object(g, '_WORD_SCRIPT', script), g.WordSession() as word:
+            self.assertIsNone(word.measure(Document())())
+            with self.assertRaisesRegex(RuntimeError, '找不到 Microsoft Word'):    # 量位置已經失敗過，轉 PDF 仍要說得出原因
+                g.export_pdf('a.docx', 'a.pdf', word)
+
+    def test_word_that_never_answers_times_out(self):
+        with mock.patch.object(g, '_WORD_SCRIPT', 'Start-Sleep 60'), g.WordSession() as word:
+            self.assertIsNone(word.measure(Document(), timeout=1)())
+            word._process.wait(10)                                   # 逾時的背景程序有被結束
 
 
 class DocumentStructureTest(BuildReportTest):

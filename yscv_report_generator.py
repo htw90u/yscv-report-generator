@@ -17,9 +17,11 @@ import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from tkinter import ttk, filedialog, scrolledtext
@@ -160,14 +162,18 @@ HEADER_H = 0.32         # 分類標題列
 SPACER_H = 0.15         # 分類表格之間的間隔
 HEADING_H = 0.45        # 「九、服勤照片」標題
 PHOTO_ROW_PAD = 0.04
+TEXT_GAP = 0.3          # 「八」的文字和「九、服勤照片」在同一頁時，中間空一行
+MAX_TEXT_GAP = 0.6      # 照片下面還有空位時，中間最多空到兩行
 CAPTION_LINE_H = 0.2    # 說明文字每行高度（12pt）
 CAPTION_PAD = 0.08
+PHOTO_WORKERS = 6       # 同時處理幾張照片（太多會占用大量記憶體）
 GRID_COLS = 6           # 照片表格的格線數：一列放 1、2、3 張都能整除
 MAX_ROW_PHOTO_H = 5.5   # 為了填滿頁面而放大時，照片高度的上限（吋）
 MIN_SHRINK = {1: 0.7, 2: 0.7, 3: 0.85}   # 為了少留白，照片最多縮到原本高度的幾倍（依一列幾張；3 張並排已經較小）
-PAGE_COST = 3.0         # 排版評分：多一頁、一列只有 1 張、一列 3 張、縮小、放大各扣幾分（留白是「吋數的平方」）
-LONE_COST = 1.5
-TRIPLE_COST = 0.6
+PAGE_COST = 3.0         # 排版評分：多一頁、一列只有 1 張、縮小、放大各扣幾分（留白是「吋數的平方」）
+LONE_COST = 2.5
+PAIR_COST = 1.0         # 直式選 3 張並排時，只排 2 張的列要扣分（張數湊不滿 3，或可以避免大片留白時才用）
+PORTRAIT_PER_ROW = (3, 2)   # 直式照片每列幾張：可以選的張數，第一個是預設
 SHRINK_COST = 1.5
 GROW_COST = 0.3
 PAGE_SAFETY = 0.25      # 每頁預留的誤差空間，避免估算偏差造成多出一頁
@@ -506,6 +512,10 @@ def prepare_image(path, rotation=0, crop=None):
     rotation = normalize_rotation(rotation)
     crop = normalize_crop(crop)
     with Image.open(path) as img:
+        if crop is None and img.format == 'JPEG':       # 反正要縮小：解碼時就先縮成 1/2、1/4（長寬都不會低於上限），快很多
+            turned = img.getexif().get(0x0112, 1) in (5, 6, 7, 8)
+            if (img.height if turned else img.width) > MAX_IMAGE_WIDTH_PX and rotation % 180 == 0:
+                img.draft(None, (MAX_IMAGE_WIDTH_PX, MAX_IMAGE_WIDTH_PX))
         needs_rotate = img.getexif().get(0x0112, 1) not in (0, 1) or rotation != 0 or crop is not None
         if needs_rotate:
             img = rotate_clockwise(apply_crop(ImageOps.exif_transpose(img), crop), rotation)
@@ -689,13 +699,26 @@ def _fit_page(rows, room, last):
     return blank ** 2 + GROW_COST * ratio ** 2, [r.preferred + ratio * (r.high - r.preferred) for r in rows]
 
 
-def plan_pages(categories, page_h, start_y, table_w, max_h):
+def page_height(rows):
+    """一頁照片用掉的高度：每段分類的標題列與間隔、說明文字、照片。"""
+    used, last = 0.0, None
+    for row in rows:
+        if row.category != last:
+            used += HEADER_H + (SPACER_H if last is not None else 0.0)
+            last = row.category
+        used += row.text_h + max(p.img_h for p in row.items)
+    return used
+
+
+def plan_pages(categories, page_h, start_y, table_w, max_h, portrait_per_row=PORTRAIT_PER_ROW[0], text_y=None):
     """安排所有照片：決定每列幾張、在哪裡換頁、每列多高，讓整份報告的留白最少。回傳 [[PhotoRow, ...], ...]（每頁一個清單）。
 
     - 照片順序完全依使用者排的；分類之間依原本順序、不交錯；同一列一定同方向（橫式與直式不並排）。
-    - 每列 2 張；直式可以 3 張並排；只有同方向的張數是單數時，最後一張才會自己一列。
+    - 橫式每列 2 張；直式每列 portrait_per_row 張（3 張時湊不滿的用 2 張補，例如 4 張排成 2＋2）；剩一張才自己一列。
     - 照片高度可以在 PhotoRow 的範圍內伸縮，把頁面填滿；不是逐列「放不下就換頁」，而是比較整份的扣分，選最好的換頁位置。
     - page_h 為內文可用高度，start_y 為照片區開始時已用掉的高度，table_w 為表格寬度，max_h 為直式照片平常的高度上限（吋）。
+    - text_y：前面的文字在這一頁用掉的高度。有給就讓照片區（標題高度是 start_y）接在文字後面；剩下的空間放不下、
+      或換頁比較好時，回傳的第一頁是空清單，表示照片區要從新的一頁開始。
     """
     photos = [(name, item) for name, items in categories.items() for item in items]
     count = len(photos)
@@ -708,10 +731,16 @@ def plan_pages(categories, page_h, start_y, table_w, max_h):
         run = 1          # 從這張開始，連續同分類、同方向的張數（最多看 3 張）
         while run < 3 and i + run < count and key(i + run) == key(i):
             run += 1
-        sizes = [min(run, 2)] + ([3] if run == 3 and not photos[i][1].landscape else [])
+        sizes = [min(run, 2)] + ([3] if run == 3 and portrait_per_row == 3 and not photos[i][1].landscape else [])
         options.append([PhotoRow(photos[i][0], [p for _, p in photos[i:i + n]], table_w, max_h) for n in sizes])
 
-    best = [None] * count + [(0.0, None, None)]      # best[i]：從第 i 張開始新的一頁，(總扣分, 這頁的列, 各列高度)
+    # best[i]：從第 i 張開始新的一頁，(總扣分, 這頁的列, 各列高度)；best['text']：第一張接在文字後面的那一頁
+    best = {count: (0.0, None, None)}
+
+    def row_cost(row):
+        if len(row.items) == 1:
+            return LONE_COST
+        return PAIR_COST if portrait_per_row == 3 and len(row.items) == 2 and not row.items[0].landscape else 0.0
 
     def try_page(start, index, rows, used, low, penalty):
         """這頁已經有 rows，試著再加一列（從第 index 張開始）。"""
@@ -720,16 +749,16 @@ def plan_pages(categories, page_h, start_y, table_w, max_h):
             if not rows or rows[-1].category != row.category:
                 header = HEADER_H + (SPACER_H if rows else 0.0)
             new_used, new_low = used + header + row.text_h, low + row.low
-            if rows and new_used + new_low > page_h:
+            if (rows or start == 'text') and new_used + new_low > page_h:
                 continue
             new_rows = rows + [row]
-            new_penalty = penalty + {1: LONE_COST, 2: 0.0, 3: TRIPLE_COST}[len(row.items)]
+            new_penalty = penalty + row_cost(row)
             end = index + len(row.items)
             fitted = _fit_page(new_rows, page_h - new_used, end == count)
             if fitted is None:                       # 說明太長、一列就超過一頁：只好照最小的尺寸放
                 fitted = (0.0, [r.low for r in new_rows])
             cost = PAGE_COST + new_penalty + fitted[0] + best[end][0]
-            if best[start] is None or cost < best[start][0]:
+            if start not in best or cost < best[start][0]:
                 best[start] = (cost, new_rows, fitted[1])
             if end < count:
                 try_page(start, end, new_rows, new_used, new_low, new_penalty)
@@ -737,13 +766,20 @@ def plan_pages(categories, page_h, start_y, table_w, max_h):
     for start in range(count - 1, -1, -1):
         try_page(start, start, [], start_y if start == 0 else 0.0, 0.0, 0.0)
 
-    pages, index = [], 0
+    pages, index, key_now = [], 0, 0
+    if count and text_y is not None:
+        try_page('text', 0, [], text_y + start_y, 0.0, 0.0)
+        if 'text' in best and best['text'][0] <= best[0][0] + (page_h - text_y) ** 2:
+            key_now = 'text'
+        else:
+            pages.append([])
     while index < count:
-        _, rows, heights = best[index]
+        _, rows, heights = best[key_now]
         for row, photo_h in zip(rows, heights):
             row.apply(photo_h)
         pages.append(rows)
         index += sum(len(r.items) for r in rows)
+        key_now = index
     return pages
 
 
@@ -789,28 +825,35 @@ def _merge_cells(row, count):
 
 def _load_photos(photo_files, captions, fit_width, max_portrait_h, warnings, rotations=None, crops=None):
     """載入照片並計算尺寸。載入失敗的照片以文字佔位，不中斷整份報告。"""
-    categories = {}
-    for category, paths in photo_files.items():
-        items = []
-        for path in paths:
-            caption = captions.get(category, {}).get(path, '')  # 沒填說明就是空白
-            item = PhotoItem(path=path, caption=caption)
+    def load(job):
+        category, path = job
+        try:
+            return prepare_image(path, (rotations or {}).get(category, {}).get(path, 0),
+                                 (crops or {}).get(category, {}).get(path)), None
+        except Exception as e:
+            return None, e
+
+    jobs = [(category, path) for category, paths in photo_files.items() for path in paths]
+    with ThreadPoolExecutor(max_workers=max(1, min(PHOTO_WORKERS, os.cpu_count() or 1))) as pool:
+        loaded = list(pool.map(load, jobs))         # 結果的順序和 jobs 相同
+    categories = {category: [] for category in photo_files}
+    for (category, path), (image, error) in zip(jobs, loaded):
+        item = PhotoItem(path=path, caption=captions.get(category, {}).get(path, ''))  # 沒填說明就是空白
+        if error is None:
+            item.source, (item.px_w, item.px_h) = image
+            size_photo(item, fit_width, max_portrait_h)
+        else:
             name = os.path.basename(path)
-            try:
-                item.source, (item.px_w, item.px_h) = prepare_image(
-                    path, (rotations or {}).get(category, {}).get(path, 0), (crops or {}).get(category, {}).get(path))
-                size_photo(item, fit_width, max_portrait_h)
-            except Exception as e:
-                logging.error(f"無法載入照片 {name}: {e}")
-                warnings.append(f"照片「{name}」無法載入：{e}")
-                item.failed = True
-                item.img_w, item.img_h = fit_width, 0.4
-            items.append(item)
-        categories[category] = items
+            logging.error(f"無法載入照片 {name}: {error}")
+            warnings.append(f"照片「{name}」無法載入：{error}")
+            item.failed = True
+            item.img_w, item.img_h = fit_width, 0.4
+        categories[category].append(item)
     return categories
 
 
-def _add_photo_section(doc, main_table, photo_files, captions, warnings, rotations=None, crops=None):
+def _add_photo_section(doc, main_table, photo_files, captions, warnings, rotations=None, crops=None,
+                       portrait_per_row=PORTRAIT_PER_ROW[0], measure=None):
     body = doc.element.body
 
     # 只刪除內容含「照片」的舊照片表格，避免誤刪其他表格
@@ -831,15 +874,15 @@ def _add_photo_section(doc, main_table, photo_files, captions, warnings, rotatio
     in_table = '九、服勤照片' in _all_text(main_table)
     anchor = None
     start_y = 0.0
+    text_y = None
     break_on_first_table = False
 
     if heading_p is not None:
-        # 模板用大量空白段落把標題推到下一頁，改成「標題前換頁」，並清掉標題前後的空白段落
+        # 模板用大量空白段落把標題推到下一頁，清掉標題前後的空白段落，讓照片接在文字後面
         prev = heading_p._p.getprevious()
         while prev is not None and _is_empty_paragraph(prev):
             body.remove(prev)
             prev = heading_p._p.getprevious()
-        heading_p.paragraph_format.page_break_before = True
         while True:
             last = [e for e in body if e.tag != qn('w:sectPr')][-1]
             if last is not heading_p._p and _is_empty_paragraph(last):
@@ -848,6 +891,8 @@ def _add_photo_section(doc, main_table, photo_files, captions, warnings, rotatio
                 break
         anchor = heading_p._p
         start_y = HEADING_H
+        heading_p.paragraph_format.keep_with_next = True
+        wait_position = measure(doc) if measure and any(photo_files.values()) else None     # 量的同時先載入照片
     elif in_table:
         break_on_first_table = True
     else:
@@ -860,7 +905,30 @@ def _add_photo_section(doc, main_table, photo_files, captions, warnings, rotatio
         start_y = HEADING_H
 
     categories = _load_photos(photo_files, captions, fit_width, max_portrait_h, warnings, rotations, crops)
-    pages = plan_pages(categories, page_h, start_y, usable_w, max_portrait_h)
+    if heading_p is not None:
+        position = wait_position() if wait_position else None
+        text_y = None if position is None else max(0.0, position - section.top_margin / 914400)
+
+    def plan(gap):
+        return plan_pages(categories, page_h, start_y + gap, usable_w, max_portrait_h, portrait_per_row, text_y)
+
+    if text_y is None:              # 量不到文字結束的位置（例如沒有 Word）：照片從新的一頁開始
+        pages = plan(0.0)
+        if heading_p is not None:
+            heading_p.paragraph_format.page_break_before = True
+    else:
+        # 標題已經在頁首（文字剛好排滿前一頁）就不用空行；空一行放不下照片時，不空行再試一次
+        gaps = (TEXT_GAP, 0.0) if text_y > 0.05 else (0.0,)
+        for gap in gaps:
+            pages = plan(gap)
+            if not pages or pages[0]:
+                break
+        if pages and not pages[0]:  # 文字那一頁剩下的空間放不下照片
+            pages = plan_pages(categories, page_h, start_y, usable_w, max_portrait_h, portrait_per_row)
+            heading_p.paragraph_format.page_break_before = True
+        elif pages and gap:         # 照片下面還有空位，就把中間再空多一點
+            blank = page_h - text_y - start_y - gap - page_height(pages[0])
+            heading_p.paragraph_format.space_before = Pt(72 * min(MAX_TEXT_GAP, gap + max(0.0, blank)))
 
     # 每頁裡連續同分類的列合成一張表格；換頁位置已經算好，直接指定「段落前換頁」，不靠 Word 自己斷
     segments = []        # [(分類, 列, 是否從新的一頁開始)]
@@ -1086,17 +1154,44 @@ def default_draft_name(data, now):
     return '_'.join(part for part in parts if part)
 
 
-_PDF_SCRIPT = r"""
+# 開一次 Word，依序處理從標準輸入收到的工作，每行一件：「measure 檔案」或「pdf 檔案 PDF檔」（路徑是 UTF-8 的 base64）。
+# 每件工作回一行結果；輸入結束（主程式關閉）就離開並關閉 Word。
+_WORD_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $word = $null
+function Decode($text) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($text)) }
+function Reply($text) { [Console]::Out.WriteLine($text); [Console]::Out.Flush() }
+function Fail($err) { Reply ('ERROR ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$err))) }
 try {
-    $word = New-Object -ComObject Word.Application
-    $word.Visible = $false
-    $word.DisplayAlerts = 0
-    $word.AutomationSecurity = 3   # 強制停用巨集（只轉換自己產生的檔案，不需要任何巨集）
-    $doc = $word.Documents.Open($env:REPORT_DOCX, $false, $true)
-    $doc.ExportAsFixedFormat($env:REPORT_PDF, 17)
-    $doc.Close($false)
+    try {
+        $word = New-Object -ComObject Word.Application
+        $word.Visible = $false
+        $word.DisplayAlerts = 0
+        $word.AutomationSecurity = 3   # 強制停用巨集（只開啟自己產生的檔案，不需要任何巨集）
+    } catch { Fail $_; exit 1 }
+    while (($line = [Console]::In.ReadLine()) -ne $null) {
+        $part = $line.Split(' ')
+        $doc = $null
+        try {
+            $doc = $word.Documents.Open((Decode $part[1]), $false, $true)
+            if ($part[0] -eq 'measure') {
+                # 最後一段（照片標題）開頭的位置，從頁面上緣算起（點）；6 = wdVerticalPositionRelativeToPage
+                $doc.Repaginate()
+                $range = $doc.Paragraphs.Last.Range
+                $range.Collapse(1)
+                $result = ([double]$range.Information(6)).ToString([Globalization.CultureInfo]::InvariantCulture)
+            } else {
+                $doc.ExportAsFixedFormat((Decode $part[2]), 17)
+                $result = 'done'
+            }
+            $doc.Close($false)
+            $doc = $null
+            Reply ('OK ' + $result)
+        } catch {
+            Fail $_
+            if ($doc -ne $null) { try { $doc.Close($false) } catch {} }
+        }
+    }
 } finally {
     # 只在沒有其他文件開著時才關閉 Word，避免影響使用者正在用的 Word
     if ($word -ne $null -and $word.Documents.Count -eq 0) { $word.Quit() }
@@ -1110,21 +1205,117 @@ def _powershell_path():
     return path if os.path.exists(path) else 'powershell'
 
 
-def export_pdf(docx_path, pdf_path, timeout=180):
-    """用 Word 把 docx 轉成 PDF（需要 Windows 與已安裝的 Word）。失敗時丟出 RuntimeError。"""
-    if sys.platform != 'win32':
-        raise RuntimeError("目前只支援在 Windows 上用 Word 轉換 PDF")
-    encoded = base64.b64encode(_PDF_SCRIPT.encode('utf-16-le')).decode('ascii')
-    env = dict(os.environ, REPORT_DOCX=os.path.abspath(docx_path), REPORT_PDF=os.path.abspath(pdf_path))
+class WordSession:
+    """在背景開著的 Word：建立時就開始啟動（不用等），量位置與轉 PDF 共用同一個，省下重複啟動的時間。
+
+    啟動失敗（例如沒有安裝 Word）不會在建立時報錯，而是在使用時丟出 RuntimeError。用完要 close()。
+    """
+
+    def __init__(self):
+        self._process = None
+        self._replies = queue.Queue()
+        self._failure = "Word 轉換 PDF 失敗"      # 最近一次失敗的原因：程序結束後，之後的工作也回報這個
+        if sys.platform != 'win32':
+            return
+        encoded = base64.b64encode(_WORD_SCRIPT.encode('utf-16-le')).decode('ascii')
+        try:
+            self._process = subprocess.Popen(
+                [_powershell_path(), '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        except OSError as e:
+            logging.error(f"無法啟動 PowerShell: {e}")
+            return
+        threading.Thread(target=self._read_replies, args=(self._process.stdout,), daemon=True).start()
+
+    def _read_replies(self, stream):
+        with stream:
+            for line in stream:
+                if line.startswith((b'OK ', b'ERROR ')):
+                    self._replies.put(line.decode('ascii', errors='replace').strip())
+        self._replies.put(None)       # 程序結束了
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def send(self, action, *paths):
+        """交出一件工作（不等結果）。"""
+        if sys.platform != 'win32':
+            raise RuntimeError("目前只支援在 Windows 上用 Word 轉換 PDF")
+        if self._process is None:
+            raise RuntimeError("無法執行 Word 轉換")
+        line = ' '.join([action, *(base64.b64encode(os.path.abspath(p).encode('utf-8')).decode('ascii') for p in paths)])
+        try:
+            self._process.stdin.write(line.encode('ascii') + b'\n')
+            self._process.stdin.flush()
+        except (OSError, ValueError):
+            pass                      # Word 沒啟動成功、程序已經結束：原因在 receive() 取得
+
+    def receive(self, timeout):
+        """等最早交出的那件工作完成，回傳結果文字；失敗丟 RuntimeError。"""
+        try:
+            reply = self._replies.get(timeout=timeout)
+        except queue.Empty:
+            self.kill()               # 之後的回覆會對不上工作，這個 Word 不能再用
+            raise RuntimeError(f"Word 超過 {timeout} 秒沒有回應")
+        if reply is None:
+            self._replies.put(None)
+            raise RuntimeError(self._failure)
+        status, _, detail = reply.partition(' ')
+        if status == 'ERROR':
+            self._failure = _describe_pdf_failure(base64.b64decode(detail))
+            raise RuntimeError(self._failure)
+        return detail
+
+    def measure(self, doc, timeout=60):
+        """開始量 doc 最後一段從頁面上緣算起的位置，回傳「等結果的函式」：結果是吋，量不到是 None。"""
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        try:
+            path = os.path.join(folder.name, 'measure.docx')
+            doc.save(path)
+            self.send('measure', path)
+        except (OSError, RuntimeError) as e:
+            folder.cleanup()
+            logging.error(f"無法用 Word 量文字結束的位置，照片從新的一頁開始: {e}")
+            return lambda: None
+
+        def wait():
+            try:
+                return float(self.receive(timeout)) / 72
+            except (RuntimeError, ValueError) as e:
+                logging.error(f"無法用 Word 量文字結束的位置，照片從新的一頁開始: {e}")
+                return None
+            finally:
+                folder.cleanup()
+        return wait
+
+    def close(self):
+        """告訴背景程序沒有工作了；它會自己關閉 Word 並結束，不用等。"""
+        if self._process is not None:
+            try:
+                self._process.stdin.close()
+            except OSError:
+                pass
+
+    def kill(self):
+        if self._process is not None:
+            self._process.kill()
+
+
+def export_pdf(docx_path, pdf_path, word=None, timeout=180):
+    """用 Word 把 docx 轉成 PDF（需要 Windows 與已安裝的 Word）。失敗時丟出 RuntimeError。word 是已經開著的 WordSession。"""
+    session = word or WordSession()
     try:
-        result = subprocess.run(
-            [_powershell_path(), '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-            env=env, capture_output=True, timeout=timeout,
-            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise RuntimeError(f"無法執行 Word 轉換：{e}")
-    if result.returncode != 0 or not os.path.exists(pdf_path):
-        raise RuntimeError(_describe_pdf_failure(result.stderr or result.stdout or b''))
+        session.send('pdf', docx_path, pdf_path)
+        session.receive(timeout)
+    finally:
+        if word is None:              # 自己開的才關
+            session.close()
+    if not os.path.exists(pdf_path):
+        raise RuntimeError(_describe_pdf_failure(b''))
 
 
 def _describe_pdf_failure(raw):
@@ -1152,8 +1343,9 @@ def xml_safe_inputs(data, captions):
             {cat: {path: xml_safe(text) for path, text in items.items()} for cat, items in (captions or {}).items()})
 
 
-def build_report(template_path, data, photo_files, captions, output_path, rotations=None, crops=None):
-    """產生報告並存檔，回傳警告訊息清單。"""
+def build_report(template_path, data, photo_files, captions, output_path, rotations=None, crops=None,
+                 portrait_per_row=PORTRAIT_PER_ROW[0], measure=None):
+    """產生報告並存檔，回傳警告訊息清單。measure 用來量最後一段的位置（WordSession.measure），沒給就讓照片從新的一頁開始。"""
     data, captions = xml_safe_inputs(data, captions)
     doc = Document(template_path)
     if len(doc.tables) < 1:
@@ -1161,7 +1353,7 @@ def build_report(template_path, data, photo_files, captions, output_path, rotati
     main_table = doc.tables[0]
 
     warnings = _fill_main_table(main_table, data)
-    _add_photo_section(doc, main_table, photo_files, captions, warnings, rotations, crops)
+    _add_photo_section(doc, main_table, photo_files, captions, warnings, rotations, crops, portrait_per_row, measure)
     doc.save(output_path)
     return warnings
 
@@ -1655,6 +1847,12 @@ def load_settings(settings_path):
     return data if isinstance(data, dict) else {}
 
 
+def load_portrait_per_row(settings_path):
+    """報告裡直式照片每列幾張（上次的選擇）；沒有設定或設定檔被亂改就用預設。"""
+    value = load_settings(settings_path).get('portrait_per_row')
+    return value if type(value) is int and value in PORTRAIT_PER_ROW else PORTRAIT_PER_ROW[0]
+
+
 def save_settings(settings_path, **changes):
     """把 changes 合併進設定檔（不會蓋掉其他設定）。回傳是否寫入成功。"""
     data = load_settings(settings_path)
@@ -1783,6 +1981,7 @@ class ReportGeneratorGUI:
     CAPTION_LABELS = ('說明：',)       # 每張照片要填幾個欄位（多個欄位的內容以換行串在一起存成說明）
     ENTRY_FIELDS = ENTRY_FIELDS
     REPORT_DATE_FIELDS = REPORT_DATE_FIELDS
+    CHOOSE_PORTRAIT_PER_ROW = True          # 照片分頁有「直式照片每列幾張」的選項（其他回報單的照片版面是範本固定的）
     DEFAULT_FIELDS = {}               # 欄位預設值 {欄位名稱: 文字}：欄位是空的就自動帶入，之後可以自由修改
     FIELD_TAB = FIELD_TAB
     FIELD_NAMES = FIELD_NAMES
@@ -1798,6 +1997,8 @@ class ReportGeneratorGUI:
         scale_gui_fonts(root, GUI_FONT_DELTA, self.font_family, GUI_FONT_WEIGHT)
         self.theme_name = self._load_theme_setting()
         self.palette = THEMES[self.theme_name]
+        self.portrait_per_row = load_portrait_per_row(self.settings_path)
+        self._word = None              # 產生報告期間開著的 Word（WordSession）
         self._tab_leading = {}         # 分頁標題 -> 標籤前面本來就有的圖示（PIL 圖，例如生態廁所的廁所圖示）
         self._tab_states = {}
         self._photo_tab_states = {}
@@ -2393,6 +2594,11 @@ class ReportGeneratorGUI:
             widget.insert('insert', '\n' + prefix)
         return 'break'
 
+    def _on_portrait_per_row(self, _event=None):
+        self.portrait_per_row = PORTRAIT_PER_ROW[self.portrait_box.current()]
+        self.portrait_box.selection_clear()
+        save_settings(self.settings_path, portrait_per_row=self.portrait_per_row)
+
     def create_photo_tab(self, notebook, title):
         """服勤照片：六個分類用小分頁切換；左邊是兩欄表格（檔名｜說明），右邊是預覽與說明輸入框。"""
         inner = self.make_scrollable_tab(notebook, title)
@@ -2486,7 +2692,16 @@ class ReportGeneratorGUI:
             self.caption_vars.append(var)
             self.caption_entries.append(entry)
         self.caption_var, self.caption_entry = self.caption_vars[0], self.caption_entries[0]
-        ttk.Label(right, text="Enter：儲存並跳到下一張", style='Hint.TLabel').grid(row=3, column=0, sticky=tk.W, pady=(2, 0))
+        bottom = ttk.Frame(right)
+        bottom.grid(row=3, column=0, sticky=(tk.W, tk.E), pady=(2, 0))
+        ttk.Label(bottom, text="Enter：儲存並跳到下一張", style='Hint.TLabel').pack(side=tk.LEFT)
+        if self.CHOOSE_PORTRAIT_PER_ROW:
+            self.portrait_box = ttk.Combobox(bottom, values=[f'{n} 張' for n in PORTRAIT_PER_ROW], state='readonly',
+                                             width=5, justify=tk.CENTER)
+            self.portrait_box.set(f'{self.portrait_per_row} 張')
+            self.portrait_box.pack(side=tk.RIGHT)
+            self.portrait_box.bind('<<ComboboxSelected>>', self._on_portrait_per_row)
+            ttk.Label(bottom, text="報告裡直式照片每列：", style='Field.TLabel').pack(side=tk.RIGHT, padx=(0, 4))
         self.photo_preview = preview
         for category in self.PHOTO_CATEGORIES:
             self.previews[category] = preview
@@ -3455,12 +3670,14 @@ class ReportGeneratorGUI:
             messagebox.showerror("錯誤", "以下照片檔案不存在：\n" + "\n".join(missing[:10]))
             return
 
+        self._word = WordSession()      # Word 啟動要好幾秒：先在背景開，使用者選存檔位置時就在準備了
         blanks = self.find_blank_fields(data)
         missing_captions = self.find_missing_captions()
         if blanks or missing_captions:
             # 預設「是」：按 Enter 就繼續產生；選「否」會回到第一個有問題的分頁
             if not messagebox.askyesno("有欄位尚未填寫", self.blank_fields_message(blanks, missing_captions),
                                        icon='warning', default='yes'):
+                self._release_word()
                 self._show_first_problem(blanks, missing_captions)
                 self.status_label.config(text="已取消產生報告，請補齊未填欄位或照片說明")
                 return
@@ -3473,8 +3690,10 @@ class ReportGeneratorGUI:
             filetypes=[("Word文件", "*.docx")]
         )
         if not output_path:
+            self._release_word()
             return
         if os.path.exists(output_path) and os.path.samefile(output_path, self.template_path):
+            self._release_word()
             messagebox.showerror("錯誤", "輸出檔案不能和模板是同一個檔案，否則會覆蓋模板。\n請換一個檔名。")
             return
         self._last_dir = os.path.dirname(output_path)
@@ -3485,6 +3704,11 @@ class ReportGeneratorGUI:
                          args=(data, photo_files, captions, output_path, rotations, crops),
                          daemon=True).start()
 
+    def _release_word(self):
+        word, self._word = self._word, None
+        if word is not None:
+            word.close()
+
     # ---- 各回報單不同的部分（子類別覆寫）
     def output_name(self, data):
         return default_output_name(data)
@@ -3493,7 +3717,8 @@ class ReportGeneratorGUI:
         return default_draft_name(fields, now)
 
     def make_report(self, data, photo_files, captions, output_path, rotations=None, crops=None):
-        return build_report(self.template_path, data, photo_files, captions, output_path, rotations, crops)
+        return build_report(self.template_path, data, photo_files, captions, output_path, rotations, crops,
+                            self.portrait_per_row, self._word.measure if self._word else None)
 
     def _start_busy(self, message):
         """狀態列顯示「message 已 N 秒」並出現來回移動的進度條，游標變成等待中。"""
@@ -3539,7 +3764,7 @@ class ReportGeneratorGUI:
 
             pdf_path = os.path.splitext(output_path)[0] + '.pdf'
             try:
-                export_pdf(output_path, pdf_path)
+                export_pdf(output_path, pdf_path, self._word)
                 logging.info(f"✓ SUCCESS: PDF 已產生 {pdf_path}")
             except RuntimeError as e:
                 logging.error(f"PDF 轉換失敗: {e}")
@@ -3562,11 +3787,12 @@ class ReportGeneratorGUI:
             self._post(lambda: messagebox.showerror("錯誤", error_msg))
             self._post(lambda: self.status_label.config(text=error_msg))
         finally:
+            self._release_word()
             self._post(self._stop_busy)
             self._post(lambda: self.generate_btn.config(state=tk.NORMAL))
 
 
-BUSY_MESSAGE = "正在產生報告與 PDF（轉成 PDF 需要幾十秒，請稍候）…"
+BUSY_MESSAGE = "正在產生報告與 PDF（照片多時需要十幾秒，請稍候）…"
 IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.gif', '.bmp')
 
 
@@ -4246,6 +4472,8 @@ class ReportLauncher:
         self.root.after_idle(self._apply_strip_alignment)      # 按鈕的新位置要等這一輪排版做完才準
 
     def _apply_strip_alignment(self):
+        if self.auto_check_button is None or self.check_button is None:    # 檢查更新已關閉，沒有這兩個元件
+            return
         try:
             left = max(0, self.check_button.winfo_rootx() - self._strip.winfo_rootx())
         except tk.TclError:                                    # 視窗已經關了

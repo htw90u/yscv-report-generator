@@ -342,7 +342,7 @@ class RobustnessTest(unittest.TestCase):
             self.skipTest('只在 Windows')
         path = g._powershell_path()
         self.assertTrue(os.path.isabs(path) and os.path.exists(path), path)
-        self.assertIn('AutomationSecurity = 3', g._PDF_SCRIPT)                          # 轉 PDF 時 Word 強制停用巨集
+        self.assertIn('AutomationSecurity = 3', g._WORD_SCRIPT)                          # 轉 PDF 時 Word 強制停用巨集
 
 
 class PackagedLayoutTest(unittest.TestCase):
